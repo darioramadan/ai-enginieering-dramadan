@@ -1,0 +1,7 @@
+langchain-core>=1,<2
+langchain-openai>=1,<2
+langchain-anthropic>=1,<2
+pydantic>=2.7.4,<3
+python-dotenv>=1,<2
+pytest>=8,<10
+pytest-asyncio>=1,<2
