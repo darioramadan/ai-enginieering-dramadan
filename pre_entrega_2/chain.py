@@ -1,6 +1,8 @@
 """Pipeline LCEL con salida validada y reintentos asíncronos."""
 import logging
+import os
 import sys
+import time
 from pathlib import Path
 
 # Permite ejecutar la segunda pre-entrega desde su carpeta y compartir
@@ -17,9 +19,49 @@ from schemas import ExtraccionTecnica
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_INTENTOS = 2
+DEFAULT_MAX_CARACTERES_ENTRADA = 12000
+
 
 class RespuestaInvalida(ValueError):
     """Salida truncada, incompleta o que no cumple el esquema."""
+
+
+class TextoDemasiadoLargo(ValueError):
+    """El texto de entrada supera el máximo configurado para el prompt."""
+
+
+def _leer_entero_positivo(variable: str, valor_por_defecto: int) -> int:
+    crudo = os.getenv(variable, str(valor_por_defecto)).strip()
+    try:
+        valor = int(crudo)
+    except ValueError as exc:
+        raise ValueError(f"{variable} debe ser un entero positivo; recibido: {crudo!r}") from exc
+    if valor < 1:
+        raise ValueError(f"{variable} debe ser al menos 1; recibido: {valor}")
+    return valor
+
+
+def _max_intentos() -> int:
+    return _leer_entero_positivo("MAX_INTENTOS", DEFAULT_MAX_INTENTOS)
+
+
+def _max_caracteres_entrada() -> int:
+    return _leer_entero_positivo("MAX_CARACTERES_ENTRADA", DEFAULT_MAX_CARACTERES_ENTRADA)
+
+
+def _validar_longitud(text: str) -> None:
+    maximo = _max_caracteres_entrada()
+    if len(text) > maximo:
+        logger.warning(
+            "Texto rechazado por superar el máximo configurado (%d > %d caracteres)",
+            len(text), maximo,
+        )
+        raise TextoDemasiadoLargo(
+            f"El texto tiene {len(text)} caracteres y supera el máximo configurado ({maximo}). "
+            "Dividilo en fragmentos más chicos o aumentá MAX_CARACTERES_ENTRADA solo si el modelo "
+            "elegido soporta un contexto mayor."
+        )
 
 
 def crear_modelo():
@@ -60,7 +102,8 @@ def construir_cadena(modelo):
     ]).partial(formato=parser.get_format_instructions())
     estructurado = modelo.with_structured_output(ExtraccionTecnica, include_raw=True)
     return (prompt | estructurado | RunnableLambda(_validar)).with_retry(
-        retry_if_exception_type=(RespuestaInvalida,), stop_after_attempt=2,
+        retry_if_exception_type=(RespuestaInvalida,),
+        stop_after_attempt=_max_intentos(),
         wait_exponential_jitter=False,
     )
 
@@ -68,5 +111,13 @@ def construir_cadena(modelo):
 async def process_text(text: str, *, cadena=None) -> ExtraccionTecnica:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("El texto de entrada no puede estar vacío")
+    _validar_longitud(text)
     logger.info("Iniciando extracción y validación")
-    return await (cadena or construir_cadena(crear_modelo())).ainvoke({"texto": text})
+    inicio = time.perf_counter()
+    try:
+        resultado = await (cadena or construir_cadena(crear_modelo())).ainvoke({"texto": text})
+    except Exception:
+        logger.warning("La invocación falló tras %.3f s", time.perf_counter() - inicio)
+        raise
+    logger.info("Extracción completada en %.3f s", time.perf_counter() - inicio)
+    return resultado
